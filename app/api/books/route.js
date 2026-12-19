@@ -65,6 +65,42 @@ function slugifySubject(raw) {
   return key.replace(/\s+/g, "_").replace(/[^a-z0-9_()'-]/g, "");
 }
 
+// Open Library search is much faster than its Subjects endpoint for the
+// category headings used by the homepage and See All pages. Map those
+// headings to search phrases that return relevant, cover-bearing books.
+const SEARCH_SUBJECT_ALIASES = {
+  anime: "manga",
+  manga: "manga",
+  mystery: "mystery",
+  detective: "detective and mystery stories",
+  business: "business",
+  history: "history",
+  thriller: "thriller",
+  thrillers: "thriller",
+  adventure: "adventure fiction",
+  "adventure fiction": "adventure fiction",
+  drama: "drama",
+  fantasy: "fantasy fiction",
+  "science fiction": "science fiction",
+  "science and fiction": "science fiction",
+  scifi: "science fiction",
+};
+
+function searchSubject(raw) {
+  const key = (raw || "").toLowerCase().trim();
+  return SEARCH_SUBJECT_ALIASES[key] || raw;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 const SUBJECT_FALLBACK_SLUGS = {
   adventure: ["adventure_fiction", "adventure_and_adventurers_fiction"],
   "adventure fiction": [
@@ -271,10 +307,14 @@ async function callGoogleBooks(params, limit) {
   const apiKey = process.env.GOOGLE_BOOKS_API_KEY;
   if (apiKey) url.searchParams.set("key", apiKey);
 
-  const res = await fetch(url.toString(), {
-    headers: { "User-Agent": "bookstore-app/1.0" },
-    next: { revalidate: 86400 },
-  });
+  const res = await fetchWithTimeout(
+    url.toString(),
+    {
+      headers: { "User-Agent": "bookstore-app/1.0" },
+      next: { revalidate: 86400 },
+    },
+    6000
+  );
   if (!res.ok) {
     const err = new Error(`Google Books responded ${res.status}`);
     err.status = res.status;
@@ -309,10 +349,14 @@ async function callOpenLibrary(params, limit) {
   url.searchParams.set("limit", String(Math.min(limit, 100)));
   if (order === "newest") url.searchParams.set("sort", "new");
 
-  const res = await fetch(url.toString(), {
-    headers: { "User-Agent": "bookstore-app/1.0" },
-    next: { revalidate: 86400 },
-  });
+  const res = await fetchWithTimeout(
+    url.toString(),
+    {
+      headers: { "User-Agent": "bookstore-app/1.0" },
+      next: { revalidate: 86400 },
+    },
+    8000
+  );
   if (!res.ok) {
     const err = new Error(`Open Library responded ${res.status}`);
     err.status = res.status;
@@ -389,10 +433,14 @@ async function callOLSubjects(slug, limit, order) {
   // The Subjects API supports `published_in` ranges but no native sort;
   // we'll sort client-side when "newest" is requested.
 
-  const res = await fetch(url.toString(), {
-    headers: { "User-Agent": "bookstore-app/1.0" },
-    next: { revalidate: 86400 },
-  });
+  const res = await fetchWithTimeout(
+    url.toString(),
+    {
+      headers: { "User-Agent": "bookstore-app/1.0" },
+      next: { revalidate: 86400 },
+    },
+    5000
+  );
   if (!res.ok) {
     const err = new Error(`OL Subjects responded ${res.status}`);
     err.status = res.status;
@@ -422,11 +470,16 @@ async function fetchBooks(params) {
 
   let result = { items: [], totalItems: 0, source: null };
 
-  // Subject-browse mode: use Open Library's curated Subjects API first.
+  // Subject-browse mode: Open Library search first. Its Subjects endpoint
+  // can take ~30s for large categories, which leaves uncached homepage and
+  // See All requests empty when the serverless function times out. Search
+  // returns the same category surfaces in roughly a second; curated subject
+  // slugs remain a bounded fallback when search has too few usable covers.
   if (mode === "subject") {
     const raw = params.get("subject") || params.get("q") || "";
     const slug = slugifySubject(raw);
     const subjectLimit = requireCover ? 100 : requestedMax;
+    const minimumUseful = Math.min(requestedMax, 12);
     const sources = [];
     let items = [];
     let totalItems = 0;
@@ -438,24 +491,31 @@ async function fetchBooks(params) {
       if (!sources.includes(source)) sources.push(source);
     };
     const needsMore = () =>
-      usableItems(items, requireCover).length < requestedMax;
+      usableItems(items, requireCover).length < minimumUseful;
 
-    try {
-      addResult(
-        await callOLSubjects(slug, subjectLimit, order),
-        "openlibrary-subjects"
-      );
-    } catch (err) {
-      result.error = err.message;
+    if (raw) {
+      const searchParams = new URLSearchParams(params.toString());
+      searchParams.delete("q");
+      searchParams.set("subject", searchSubject(raw));
+      try {
+        addResult(
+          await callOpenLibrary(searchParams, subjectLimit),
+          "openlibrary"
+        );
+      } catch (err) {
+        result.error = err.message;
+      }
     }
 
     // A subject can return works that are all unusable for a cover-required
     // rail. Judge fallback by usable items, not merely by raw item count.
-    for (const fallbackSlug of subjectFallbackSlugs(raw, slug)) {
+    // Do not chase a full 40-card page through slow fallbacks when search
+    // already returned a useful grid.
+    for (const subjectSlug of [slug, ...subjectFallbackSlugs(raw, slug)]) {
       if (!needsMore()) break;
       try {
         addResult(
-          await callOLSubjects(fallbackSlug, subjectLimit, order),
+          await callOLSubjects(subjectSlug, subjectLimit, order),
           "openlibrary-subjects"
         );
       } catch (err) {
@@ -464,20 +524,9 @@ async function fetchBooks(params) {
     }
 
     if (needsMore() && raw) {
-      const searchParams = new URLSearchParams(params.toString());
-      searchParams.delete("q");
-      searchParams.set("subject", raw);
-      try {
-        addResult(await callOpenLibrary(searchParams, 100), "openlibrary");
-      } catch (err) {
-        if (!items.length) result.error = err.message;
-      }
-    }
-
-    if (needsMore() && raw) {
       const fallbackParams = new URLSearchParams(params.toString());
       fallbackParams.delete("q");
-      fallbackParams.set("subject", raw);
+      fallbackParams.set("subject", searchSubject(raw));
       try {
         addResult(await callGoogleBooks(fallbackParams, 40), "google");
       } catch (err) {

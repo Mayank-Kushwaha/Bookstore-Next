@@ -22,7 +22,9 @@ const SeeAll = () => {
         setloading(true);
         const apiUrl = `/api/books?mode=subject&subject=${encodeURIComponent(
           heading
-        )}&orderBy=${encodeURIComponent(order || "relevance")}&maxResults=${result}`;
+        )}&orderBy=${encodeURIComponent(
+          order || "relevance"
+        )}&maxResults=${result}&requireCover=1`;
         const response = await fetch(apiUrl, { signal: controller.signal });
         if (!response.ok) {
           throw new Error(`/api/books responded ${response.status}`);
@@ -61,7 +63,7 @@ const SeeAll = () => {
           visible={true}
         />
       ) : books.length ? (
-        <Card books={books} />
+        <Card books={books} hideOnImageError />
       ) : (
         <p className="py-12 font-MyFont text-sm text-gray-500">
           No books are available in this category right now.

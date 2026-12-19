@@ -15,7 +15,8 @@ const Books = ({ heading, order, title, result }) => {
     async function fetchBooks() {
       try {
         setLoading(true);
-        const fetchCount = Math.min(Number(result) * 3 || 15, 40);
+        // Keep spare candidates so failed cover images can be replaced.
+        const fetchCount = 40;
         const apiUrl = `/api/books?mode=subject&subject=${encodeURIComponent(
           heading
         )}&orderBy=${encodeURIComponent(order)}&maxResults=${fetchCount}&requireCover=1`;
@@ -69,8 +70,12 @@ const Books = ({ heading, order, title, result }) => {
               </div>
             ))}
           </div>
-        ) : (
+        ) : books.length ? (
           <Card books={books} hideOnImageError maxVisible={visibleCount} />
+        ) : (
+          <p className="py-8 font-MyFont text-sm text-gray-500">
+            No books are available in this category right now.
+          </p>
         )}
       </div>
     </section>

@@ -60,8 +60,12 @@ const SeeAll = () => {
           wrapperClass=""
           visible={true}
         />
-      ) : (
+      ) : books.length ? (
         <Card books={books} />
+      ) : (
+        <p className="py-12 font-MyFont text-sm text-gray-500">
+          No books are available in this category right now.
+        </p>
       )}
       </div>
     </div>

@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { NextResponse } from "next/server.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,6 +63,41 @@ function slugifySubject(raw) {
   const key = raw.toLowerCase().trim();
   if (SUBJECT_ALIASES[key]) return SUBJECT_ALIASES[key];
   return key.replace(/\s+/g, "_").replace(/[^a-z0-9_()'-]/g, "");
+}
+
+const SUBJECT_FALLBACK_SLUGS = {
+  adventure: ["adventure_fiction", "adventure_and_adventurers_fiction"],
+  "adventure fiction": [
+    "adventure_fiction",
+    "adventure_and_adventurers_fiction",
+  ],
+};
+
+function subjectFallbackSlugs(raw, primarySlug) {
+  const key = (raw || "").toLowerCase().trim();
+  const candidates = [
+    ...(SUBJECT_FALLBACK_SLUGS[key] || []),
+    key.replace(/\s+/g, "_").replace(/[^a-z0-9_()'-]/g, ""),
+  ];
+  return [...new Set(candidates)].filter(
+    (slug) => slug && slug !== primarySlug
+  );
+}
+
+function usableItems(items, requireCover) {
+  return requireCover ? items.filter((item) => item.hasCover) : items;
+}
+
+function mergeItems(existing, incoming) {
+  const seen = new Set(existing.map((item) => item.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
 }
 
 function upgradeImage(url) {
@@ -306,10 +341,16 @@ function normalizeOLSubjectWork(work) {
     : "https://openlibrary.org";
 
   const coverId = work.cover_id || work.cover_i;
+  const coverEditionKey = work.cover_edition_key;
   const cover = coverId
     ? {
         thumbnail: `https://covers.openlibrary.org/b/id/${coverId}-M.jpg?default=false`,
         small: `https://covers.openlibrary.org/b/id/${coverId}-S.jpg?default=false`,
+      }
+    : coverEditionKey
+    ? {
+        thumbnail: `https://covers.openlibrary.org/b/olid/${coverEditionKey}-M.jpg?default=false`,
+        small: `https://covers.openlibrary.org/b/olid/${coverEditionKey}-S.jpg?default=false`,
       }
     : null;
 
@@ -383,30 +424,73 @@ async function fetchBooks(params) {
 
   // Subject-browse mode: use Open Library's curated Subjects API first.
   if (mode === "subject") {
-    const slug = slugifySubject(params.get("subject") || params.get("q") || "");
+    const raw = params.get("subject") || params.get("q") || "";
+    const slug = slugifySubject(raw);
+    const subjectLimit = requireCover ? 100 : requestedMax;
+    const sources = [];
+    let items = [];
+    let totalItems = 0;
+
+    const addResult = (next, source) => {
+      if (!next?.items?.length) return;
+      items = mergeItems(items, next.items);
+      totalItems = Math.max(totalItems, next.totalItems || 0);
+      if (!sources.includes(source)) sources.push(source);
+    };
+    const needsMore = () =>
+      usableItems(items, requireCover).length < requestedMax;
+
     try {
-      const subj = await callOLSubjects(slug, upstreamLimit, order);
-      if (subj.items.length) {
-        result = { ...subj, source: "openlibrary-subjects" };
-      }
+      addResult(
+        await callOLSubjects(slug, subjectLimit, order),
+        "openlibrary-subjects"
+      );
     } catch (err) {
       result.error = err.message;
     }
-    // Fallback for unknown/empty subjects: Google Books subject: operator.
-    if (!result.items.length) {
-      const fallbackParams = new URLSearchParams(params.toString());
-      const raw = params.get("subject") || params.get("q") || "";
-      if (raw) {
-        fallbackParams.delete("q");
-        fallbackParams.set("subject", raw);
-        try {
-          const gb = await callGoogleBooks(fallbackParams, upstreamLimit);
-          if (gb.items.length) result = { ...gb, source: "google" };
-        } catch (err) {
-          if (!result.items.length) result.error = err.message;
-        }
+
+    // A subject can return works that are all unusable for a cover-required
+    // rail. Judge fallback by usable items, not merely by raw item count.
+    for (const fallbackSlug of subjectFallbackSlugs(raw, slug)) {
+      if (!needsMore()) break;
+      try {
+        addResult(
+          await callOLSubjects(fallbackSlug, subjectLimit, order),
+          "openlibrary-subjects"
+        );
+      } catch (err) {
+        if (!items.length) result.error = err.message;
       }
     }
+
+    if (needsMore() && raw) {
+      const searchParams = new URLSearchParams(params.toString());
+      searchParams.delete("q");
+      searchParams.set("subject", raw);
+      try {
+        addResult(await callOpenLibrary(searchParams, 100), "openlibrary");
+      } catch (err) {
+        if (!items.length) result.error = err.message;
+      }
+    }
+
+    if (needsMore() && raw) {
+      const fallbackParams = new URLSearchParams(params.toString());
+      fallbackParams.delete("q");
+      fallbackParams.set("subject", raw);
+      try {
+        addResult(await callGoogleBooks(fallbackParams, 40), "google");
+      } catch (err) {
+        if (!items.length) result.error = err.message;
+      }
+    }
+
+    result = {
+      ...result,
+      items,
+      totalItems,
+      source: sources.length ? sources.join("+") : null,
+    };
   } else {
     // Full-text search: Google Books primary, Open Library fallback.
     try {
@@ -426,9 +510,10 @@ async function fetchBooks(params) {
     }
   }
 
-  let items = result.items;
-  if (requireCover) items = items.filter((it) => it.hasCover);
-  items = items.slice(0, requestedMax);
+  const items = usableItems(result.items, requireCover).slice(
+    0,
+    requestedMax
+  );
 
   return { items, totalItems: result.totalItems, source: result.source };
 }
@@ -453,7 +538,8 @@ export async function GET(request) {
 
   const work = (async () => {
     const payload = await fetchBooks(searchParams);
-    cacheSet(cacheKey, payload);
+    // Never pin a transient upstream failure/empty category for 24 hours.
+    if (payload.items.length) cacheSet(cacheKey, payload);
     return payload;
   })();
   inflight.set(cacheKey, work);
@@ -464,7 +550,9 @@ export async function GET(request) {
       headers: {
         "x-cache": "MISS",
         "x-source": payload.source || "unknown",
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": payload.items.length
+          ? "public, max-age=86400"
+          : "no-store",
       },
     });
   } catch (err) {

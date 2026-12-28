@@ -40,7 +40,10 @@ const SUBJECT_ALIASES = {
   "mystery": "mystery_and_detective_stories",
   "detective": "detective_and_mystery_stories",
   "business": "business",
-  "history": "history",
+  // Bare "history" is one of Open Library's largest subjects; its search
+  // and Subjects endpoints time out / return "temporarily unavailable".
+  // "world history" returns the same kind of books reliably.
+  "history": "world_history",
   "thriller": "thrillers_(fiction)",
   "thrillers": "thrillers_(fiction)",
   "adventure": "adventure_stories",
@@ -74,7 +77,7 @@ const SEARCH_SUBJECT_ALIASES = {
   mystery: "mystery",
   detective: "detective and mystery stories",
   business: "business",
-  history: "history",
+  history: "world history",
   thriller: "thriller",
   thrillers: "thriller",
   adventure: "adventure fiction",
@@ -109,12 +112,16 @@ const SUBJECT_FALLBACK_SLUGS = {
   ],
 };
 
+// Raw slugs too large for Open Library to serve before the function
+// timeout; never use them even as a last-resort fallback.
+const SLOW_SUBJECT_SLUGS = new Set(["history"]);
+
 function subjectFallbackSlugs(raw, primarySlug) {
   const key = (raw || "").toLowerCase().trim();
   const candidates = [
     ...(SUBJECT_FALLBACK_SLUGS[key] || []),
     key.replace(/\s+/g, "_").replace(/[^a-z0-9_()'-]/g, ""),
-  ];
+  ].filter((slug) => !SLOW_SUBJECT_SLUGS.has(slug));
   return [...new Set(candidates)].filter(
     (slug) => slug && slug !== primarySlug
   );

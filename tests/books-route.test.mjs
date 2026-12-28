@@ -157,3 +157,41 @@ test("See All requests cover-bearing cards like the homepage", async () => {
   assert.match(page, /requireCover=1/);
   assert.match(page, /<Card books=\{books\} hideOnImageError \/>/);
 });
+
+test("History maps to world history, never the slow bare history subject", async () => {
+  const originalFetch = global.fetch;
+  const calls = [];
+
+  global.fetch = async (url) => {
+    const href = String(url);
+    calls.push(href);
+    assert.ok(!href.includes("subject=history&"), `slow subject used: ${href}`);
+    assert.ok(!href.includes("/subjects/history.json"), `slow slug used: ${href}`);
+    if (href.includes("/search.json")) {
+      assert.equal(new URL(href).searchParams.get("subject"), "world history");
+      return jsonResponse({
+        numFound: 12,
+        docs: Array.from({ length: 12 }, (_, index) => ({
+          key: `/works/OL${index + 400}W`,
+          title: `World History ${index + 1}`,
+          author_name: ["Real Author"],
+          cover_i: 5000 + index,
+        })),
+      });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  };
+
+  try {
+    const response = await GET(
+      new Request(
+        "http://localhost/api/books?mode=subject&subject=history&orderBy=relevance&maxResults=40&requireCover=1"
+      )
+    );
+    const payload = await response.json();
+    assert.equal(payload.items.length, 12);
+    assert.equal(calls.length, 1);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
